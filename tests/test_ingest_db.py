@@ -252,11 +252,9 @@ class TestIngestOnceRecordsRuns(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.db_path = Path(tmp.name) / "test.db"
         self.real_connect = db.connect
-        for target, value in [("ingest.__main__.db.connect", lambda: self.real_connect(self.db_path)),
-                              ("ingest.__main__.OUTPUT_DIR", Path(tmp.name) / "raw")]:
-            patcher = patch(target, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch("ingest.__main__.db.connect", lambda: self.real_connect(self.db_path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.client = MagicMock()
 
     def runs(self):
