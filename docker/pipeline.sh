@@ -10,10 +10,16 @@ IDS="${NORAD_IDS:-25544}"
 INTERVAL="${PIPELINE_INTERVAL_SECONDS:-900}"
 
 while true; do
+  delay="$INTERVAL"
   for id in $IDS; do
+    if [ ! -s "data/raw/$id.jsonl" ]; then
+      echo "[pipeline] waiting for raw frames for NORAD $id"
+      delay=15
+      continue
+    fi
     echo "[pipeline] decode + store for NORAD $id"
     python -m decode "$id" && python -m store "$id" \
       || echo "[pipeline] NORAD $id skipped (see message above)"
   done
-  sleep "$INTERVAL"
+  sleep "$delay"
 done

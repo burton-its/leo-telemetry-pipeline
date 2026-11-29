@@ -52,7 +52,8 @@ services:
   # Static Cesium globe served by nginx, which proxies /api to the api service.
   web:
     build:
-      context: ./globe-tracker
+      context: .
+      dockerfile: globe-tracker/Dockerfile
       args:
         # Baked into the JS bundle at build time (Vite), so use a scoped token.
         VITE_CESIUM_ION_TOKEN: ${VITE_CESIUM_ION_TOKEN:?set VITE_CESIUM_ION_TOKEN in .env}

@@ -1,5 +1,8 @@
 import {
   CzmlDataSource,
+  Cartesian3,
+  Color,
+  CustomDataSource,
   Ion,
   ImageryLayer,
   IonWorldImageryStyle,
@@ -15,7 +18,7 @@ import "./style.css";
 
 // Prep query for LEOs.
 // TODO: Create add/remove functions.
-const NORAD_IDS = [1, 2, 5, 114, 20580, 7530, 25544, 48274, 50463, 44714, 100000];
+const NORAD_IDS = [25544, 20580, 48274, 7530];
 const QUERY = NORAD_IDS.map((id) => `ids=${id}`).join("&");
 
 // Call LEO-Telemetry-API:
@@ -25,7 +28,7 @@ const TELEMETRY_URL = `/api/get-tle-telemetry?${QUERY}`;
 
 // Handle page updates:
 const UPDATE_CZML = 30 * 60 * 1000;  // 30 minutes
-const UPDATE_TELEMETRY = 1000;  // 1 second
+const UPDATE_TELEMETRY = 10000;  // 10 seconds
 
 
 // Retrieve token from .env:
@@ -58,6 +61,28 @@ viewer.clock.shouldAnimate = true;  // Run clock despite hidden animation widget
 // Prep LEOs:
 const satellites = new CzmlDataSource();
 viewer.dataSources.add(satellites);
+const reports = new CustomDataSource('APRS sender reports');
+viewer.dataSources.add(reports);
+let settings = null;
+function applySettings() {
+  if (!settings) return;
+  for (const id of NORAD_IDS) {
+    const entity = satellites.entities.getById(`sat-${id}`);
+    if (entity) entity.show = settings.visible.includes(id);
+  }
+  reports.entities.removeAll();
+  for (const p of settings.positions) {
+    if (!Number.isFinite(p.latitude) || !Number.isFinite(p.longitude) || Math.abs(p.latitude)>90 || Math.abs(p.longitude)>180) continue;
+    reports.entities.add({id:`report-${p.id}`,name:`APRS sender ${p.sender} · ${p.ts}`,position:Cartesian3.fromDegrees(p.longitude,p.latitude),point:{pixelSize:7,color:Color.ORANGE,outlineColor:Color.BLACK,outlineWidth:1}});
+  }
+}
+window.addEventListener('message', event => {
+  if (event.origin !== window.location.origin || event.source !== window.parent || event.data?.type !== 'leo-settings') return;
+  const changed = settings?.selected !== event.data.selected;
+  settings = event.data;
+  applySettings();
+  if (changed) viewer.selectedEntity = satellites.entities.getById(`sat-${settings.selected}`);
+});
 
 
 // Render LEOs:
@@ -67,6 +92,8 @@ const reload = async () => {
 
     // Load CZMLs:
     await satellites.load(CZML_URL);
+    if (settings) viewer.selectedEntity = satellites.entities.getById(`sat-${settings.selected}`);
+    applySettings();
     await updateTelemetry();
 
     // Fix satellite position using ICRF:
