@@ -7,6 +7,9 @@ __pycache__
 .env.*
 !.env.example
 data/
-globe-tracker/
+**/node_modules
+**/dist
+**/.env
+**/.env.*
 .idea
 .vscode

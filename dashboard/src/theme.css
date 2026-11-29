@@ -1,0 +1,28 @@
+/* Colors */
+:root {
+  --page: #f4f5f5;
+  --text: #222;
+  --border: #aab0b4;
+  --secondary: #565e63;
+  --surface: #fff;
+  --hover: #e4e9eb;
+  --focus: #356b89;
+  --globe: #111;
+  --divider: #d5dadd;
+  --selected: #dce5e9;
+  --muted: #56636a;
+  --label: #535b60;
+  --code: #e8ebed;
+  --table-header: #e4e8ea;
+  --table-stripe: #f6f7f7;
+  --link: #245675;
+  --error: #9a2929;
+  --success: #23653c;
+  --axis: #81898d;
+  --chart: #54788c;
+  /* Satellite markers and orbital paths */
+  --iss: #58cde0;
+  --hubble: #e6ad55;
+  --tiangong: #92cf79;
+  --ao7: #c49ae8;
+}

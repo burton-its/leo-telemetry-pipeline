@@ -1,5 +1,11 @@
 import {
   CzmlDataSource,
+  Cartesian3,
+  Color,
+  ConstantProperty,
+  PolylineGlowMaterialProperty,
+  HeadingPitchRange,
+  CustomDataSource,
   Ion,
   ImageryLayer,
   IonWorldImageryStyle,
@@ -15,17 +21,15 @@ import "./style.css";
 
 // Prep query for LEOs.
 // TODO: Create add/remove functions.
-const NORAD_IDS = [1, 2, 5, 114, 20580, 7530, 25544, 48274, 50463, 44714, 100000];
+const NORAD_IDS = [25544, 20580, 48274, 7530];
 const QUERY = NORAD_IDS.map((id) => `ids=${id}`).join("&");
 
 // Call LEO-Telemetry-API:
 // ISS Ex: http://localhost:5173/api/get-tle-telemetry?&ids=25544
 const CZML_URL = `/api/get-czml?${QUERY}`;
-const TELEMETRY_URL = `/api/get-tle-telemetry?${QUERY}`;
 
 // Handle page updates:
 const UPDATE_CZML = 30 * 60 * 1000;  // 30 minutes
-const UPDATE_TELEMETRY = 1000;  // 1 second
 
 
 // Retrieve token from .env:
@@ -48,7 +52,8 @@ const viewer = new Viewer("cesiumContainer", {
   }),
   animation: false,
   timeline: false,
-  geocoder:  false,
+  geocoder: false,
+  infoBox: false,
 });
 
 viewer.scene.globe.enableLighting = true;
@@ -58,7 +63,104 @@ viewer.clock.shouldAnimate = true;  // Run clock despite hidden animation widget
 // Prep LEOs:
 const satellites = new CzmlDataSource();
 viewer.dataSources.add(satellites);
+const reports = new CustomDataSource('APRS sender reports');
+viewer.dataSources.add(reports);
+let settings = null;
+let lastFocus = 0;
+let appearanceSignature = null;
+let reportSignature = '';
+const reportData = new Map();
 
+function updateSatelliteAppearance() {
+  const signature = JSON.stringify([settings.visible, settings.colors]);
+  if (signature === appearanceSignature) {
+    return;
+  }
+  appearanceSignature = signature;
+  for (const id of NORAD_IDS) {
+    const entity = satellites.entities.getById(`sat-${id}`);
+    if (!entity) {
+      continue;
+    }
+    entity.show = settings.visible.includes(id);
+    const color = Color.fromCssColorString(settings.colors[id]);
+    if (entity.point) {
+      entity.point.color = new ConstantProperty(color);
+    }
+    if (entity.path) {
+      entity.path.material = new PolylineGlowMaterialProperty({ color, glowPower: 0.2 });
+    }
+  }
+}
+
+function updateReportMarkers() {
+  const signature = JSON.stringify(settings.positions);
+  if (signature !== reportSignature) {
+    reportSignature = signature;
+    reports.entities.removeAll();
+    reportData.clear();
+    for (const report of settings.positions) {
+      if (!Number.isFinite(report.latitude) || !Number.isFinite(report.longitude)) {
+        continue;
+      }
+      if (Math.abs(report.latitude) > 90 || Math.abs(report.longitude) > 180) {
+        continue;
+      }
+      const id = `report-${report.id}`;
+      reportData.set(id, report);
+      reports.entities.add({
+        id,
+        name: `APRS sender ${report.sender}`,
+        position: Cartesian3.fromDegrees(report.longitude, report.latitude),
+        point: { pixelSize: 7, color: Color.ORANGE, outlineColor: Color.BLACK, outlineWidth: 1 },
+      });
+    }
+  }
+}
+
+function focusSelectedSatellite() {
+  const selected = satellites.entities.getById(`sat-${settings.selected}`);
+  if (selected && settings.focus !== lastFocus) {
+    lastFocus = settings.focus;
+    viewer.selectedEntity = selected;
+    viewer.flyTo(selected, {
+      duration: 1.2,
+      offset: new HeadingPitchRange(0, -Math.PI / 2, 18000000),
+    });
+  }
+}
+
+function applySettings() {
+  if (!settings) {
+    return;
+  }
+  viewer.scene.globe.enableLighting = settings.lighting;
+  updateSatelliteAppearance();
+  updateReportMarkers();
+  focusSelectedSatellite();
+}
+
+window.addEventListener('message', event => {
+  if (event.origin !== window.location.origin || event.source !== window.parent) {
+    return;
+  }
+  if (event.data?.type !== 'leo-settings') {
+    return;
+  }
+  settings = event.data;
+  applySettings();
+});
+
+viewer.selectedEntityChanged.addEventListener(entity => {
+  if (!entity) {
+    return;
+  }
+  if (entity.id.startsWith('sat-')) {
+    window.parent.postMessage({ type: 'leo-selected', id: Number(entity.id.slice(4)) }, location.origin);
+  } else if (reportData.has(entity.id)) {
+    window.parent.postMessage({ type: 'leo-report', report: reportData.get(entity.id) }, location.origin);
+  }
+});
 
 // Render LEOs:
 const reload = async () => {
@@ -67,7 +169,9 @@ const reload = async () => {
 
     // Load CZMLs:
     await satellites.load(CZML_URL);
-    await updateTelemetry();
+    // Reloaded entities need their display settings reapplied.
+    appearanceSignature = null;
+    applySettings();
 
     // Fix satellite position using ICRF:
     // ICRF: International Celestial Reference Frame.
@@ -81,38 +185,6 @@ const reload = async () => {
 };
 
 
-// Update telemetry in description box: 
-async function updateTelemetry() {
-  
-  try {
-
-    // Get telemetry from LEO Telemetry API:
-    const res = await fetch(TELEMETRY_URL);
-    if (!res.ok) return;
-
-    // Pullout telemetry for display in LEO description box:
-    for (const telemetry of await res.json()) {
-      const sat = satellites.entities.getById(`sat-${telemetry.norad_id}`);
-      if (!sat) continue;
-
-      sat.description =
-        `<b>NORAD:</b> ${telemetry.norad_id}<br>` +
-        `<b>Int'l designator:</b> ${telemetry.intl_designator}<br>` +
-        `<b>Inclination:</b> ${telemetry.inclination_deg.toFixed(2)}°<br>` +
-        `<b>TLE epoch:</b> ${telemetry.utc_epoch.slice(0, 19).replace("T", " ")} UTC<br>` +
-        `<b>TLE age:</b> ${telemetry.tle_age_hours.toFixed(1)} h<br>` +
-        `<b>Lat:</b> ${telemetry.latitude_deg.toFixed(2)}°<br>` +
-        `<b>Lon:</b> ${telemetry.longitude_deg.toFixed(2)}°<br>` +
-        `<b>Alt:</b> ${telemetry.altitude_km.toFixed(1)} km<br>` +
-        `<b>Ground speed:</b> ${telemetry.speed_ground_kms.toFixed(2)} km/s`;
-    }
-
-  } catch (err) {
-    console.error("Telemetry update failed:", err);
-  }
-}
-
-
-// Reload -> then: prevents double query to CelesTrak
-reload().then(() => setInterval(updateTelemetry, UPDATE_TELEMETRY));
+// The React dashboard owns the live orbital details panel.
+reload();
 setInterval(reload, UPDATE_CZML);

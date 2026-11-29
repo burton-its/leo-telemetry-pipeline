@@ -6,15 +6,18 @@ const cesiumSource = "node_modules/cesium/Build/Cesium";
 const cesiumBaseUrl = "cesiumStatic";
 
 export default defineConfig({
+  base: "/globe/",
 
   define: {
 
     // Get CesiumJS assets/workers.
-    CESIUM_BASE_URL: JSON.stringify(`/${cesiumBaseUrl}`),
+    CESIUM_BASE_URL: JSON.stringify(`/globe/${cesiumBaseUrl}`),
   },
 
   // Connect LEO Telemetry API:
   server: {
+    port: 5174,
+    strictPort: true,
     proxy: {
         "/api": "http://127.0.0.1:8000",
     },

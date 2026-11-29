@@ -1,17 +1,21 @@
-# Stage 1: build the Vite/Cesium app.
-FROM node:22-slim AS build
+FROM node:22-slim AS globe
 WORKDIR /app
-
-COPY package.json package-lock.json ./
+COPY globe-tracker/package.json globe-tracker/package-lock.json ./
 RUN npm ci
-
-COPY . .
+COPY globe-tracker/ .
 ARG VITE_CESIUM_ION_TOKEN
 ENV VITE_CESIUM_ION_TOKEN=${VITE_CESIUM_ION_TOKEN}
 RUN npm run build
 
-# Stage 2: serve the static files and proxy /api to the api service.
+FROM node:22-slim AS dashboard
+WORKDIR /app
+COPY dashboard/package*.json ./
+RUN npm install --no-audit --no-fund
+COPY dashboard/ .
+RUN npm run build
+
 FROM nginx:1.27-alpine
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
+COPY globe-tracker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=dashboard /app/dist /usr/share/nginx/html
+COPY --from=globe /app/dist /usr/share/nginx/html/globe
 EXPOSE 80
