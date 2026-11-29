@@ -1,17 +1,15 @@
 """Unit tests for the Decode stage. Uses real frames from a live ISS run (2026-11-04)."""
 
-import json
-import tempfile
 import unittest
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
-from decode.__main__ import load_raw_frames, raw_frame_from_dict, run
+from decode.__main__ import connect, run
 from decode.crc import append_fcs, crc16_x25, split_fcs
 from decode.iss import parse_ax25_ui
 from decode.models import DecodeError
 from decode.registry import (CRC_X25_TRAILING, REGISTRY, SatelliteSpec, decode_frame,
                              get_spec, register)
+from ingest import db as ingest_db
 from ingest.models import RawFrame
 
 # Real frames captured from SatNOGS DB for NORAD 25544.
@@ -19,10 +17,10 @@ REAL_APRS_HEX = "829898404040e092ac6688b0ae64a4a66092a6a66103f04956335a584620522
 REAL_JUNK_HEX = "ffff"
 
 
-def make_frame(hex_bytes=REAL_APRS_HEX, norad_id=25544):
+def make_frame(hex_bytes=REAL_APRS_HEX, norad_id=25544, seconds=0):
     return RawFrame(
         norad_id=norad_id,
-        timestamp=datetime(2026, 11, 4, 19, 57, 2, tzinfo=timezone.utc),
+        timestamp=datetime(2026, 11, 4, 19, 57, 2, tzinfo=timezone.utc) + timedelta(seconds=seconds),
         observer="IV3DXW-JN65qq",
         station_id=None,
         raw_bytes=bytes.fromhex(hex_bytes),
@@ -129,31 +127,61 @@ class TestRegistry(unittest.TestCase):
             del REGISTRY[90002]
 
 
-class TestPipelineFiles(unittest.TestCase):
-    def test_ingest_output_round_trips_into_decode(self):
-        frame = make_frame()
-        self.assertEqual(raw_frame_from_dict(frame.to_dict()), frame)
+class TestRunFromDatabase(unittest.TestCase):
+    def setUp(self):
+        self.conn = connect(":memory:")
+        self.addCleanup(self.conn.close)
 
-    def test_run_end_to_end(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            raw_dir, out_dir = Path(tmp) / "raw", Path(tmp) / "decoded"
-            raw_dir.mkdir()
-            lines = [json.dumps(make_frame().to_dict()),
-                     json.dumps(make_frame(REAL_JUNK_HEX).to_dict()),
-                     "not json at all",
-                     ""]
-            (raw_dir / "25544.jsonl").write_text("\n".join(lines) + "\n")
+    def frames_rows(self):
+        return self.conn.execute("SELECT ok, error, fields FROM frames ORDER BY ts").fetchall()
 
-            with self.assertLogs("decode.__main__", level="WARNING"):
-                summary = run(25544, raw_dir, out_dir)
+    def test_decodes_pending_frames_into_frames_table(self):
+        ingest_db.save_frames(self.conn, [make_frame(), make_frame(REAL_JUNK_HEX, seconds=1)])
 
-            self.assertEqual(summary["total"], 2)
-            self.assertEqual(summary["ok"], 1)
-            self.assertEqual(summary["unreadable_lines"], 1)
-            out = [json.loads(line) for line in (out_dir / "25544.jsonl").read_text().splitlines()]
-            self.assertEqual([row["ok"] for row in out], [True, False])
-            self.assertEqual(out[0]["fields"]["src"], "IV3DXW-2")
-            self.assertIn("too short", out[1]["error"])
+        summary = run(self.conn, 25544)
+
+        self.assertEqual((summary["total"], summary["ok"], summary["inserted"]), (2, 1, 2))
+        rows = self.frames_rows()
+        self.assertEqual([r["ok"] for r in rows], [1, 0])
+        self.assertIn('"src": "IV3DXW-2"', rows[0]["fields"])
+        self.assertIn("too short", rows[1]["error"])
+        self.assertEqual(ingest_db.get_pending_frames(self.conn, 25544), [])
+
+    def test_second_run_only_decodes_new_frames(self):
+        ingest_db.save_frames(self.conn, [make_frame()])
+        run(self.conn, 25544)
+        ingest_db.save_frames(self.conn, [make_frame(seconds=60)])
+
+        summary = run(self.conn, 25544)
+
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(len(self.frames_rows()), 2)
+        self.assertEqual(run(self.conn, 25544)["total"], 0)
+
+    def test_backlog_larger_than_one_batch_is_fully_decoded(self):
+        ingest_db.save_frames(self.conn, [make_frame(seconds=i) for i in range(7)])
+
+        summary = run(self.conn, 25544, batch_size=3)
+
+        self.assertEqual(summary["total"], 7)
+        self.assertEqual(len(self.frames_rows()), 7)
+
+    def test_only_touches_the_requested_satellite(self):
+        ingest_db.save_frames(self.conn, [make_frame(), make_frame(norad_id=99999)])
+
+        run(self.conn, 25544)
+
+        self.assertEqual(len(ingest_db.get_pending_frames(self.conn, 99999)), 1)
+
+    def test_rerun_after_crash_before_marking_adds_no_duplicates(self):
+        ingest_db.save_frames(self.conn, [make_frame()])
+        run(self.conn, 25544)
+        self.conn.execute("UPDATE raw_frames SET decoded_at = NULL")  # as if mark_decoded never ran
+
+        summary = run(self.conn, 25544)
+
+        self.assertEqual((summary["total"], summary["inserted"]), (1, 0))
+        self.assertEqual(len(self.frames_rows()), 1)
 
 
 if __name__ == "__main__":

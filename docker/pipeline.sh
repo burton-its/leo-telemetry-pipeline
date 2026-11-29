@@ -1,6 +1,7 @@
 #!/bin/sh
 # Re-runs the one-shot stages (decode -> store) for each satellite on a timer.
-# ingest runs as its own service and writes data/raw/<id>.jsonl and data/leo.db.
+# ingest runs as its own service and saves raw frames to data/leo.db; decode
+# picks up every frame it hasn't processed yet, so nothing is missed between runs.
 #
 #   NORAD_IDS                  space-separated satellites (default: ISS)
 #   PIPELINE_INTERVAL_SECONDS  pause between passes (default: 900 = 15 min)

@@ -2,30 +2,25 @@
 
 Fetches telemetry from SatNOGS and saves it to the raw_frames table in
 data/leo.db (duplicates are skipped automatically). With --every, it keeps
-running and fetches again on that interval.
-
-For now it ALSO writes data/raw/<id>.jsonl, because the Decode stage still
-reads that file. Remove write_jsonl() once Decode reads from raw_frames.
+running and fetches again on that interval. The Decode stage picks up
+new frames from raw_frames on its own.
 """
 
 import argparse
-import json
 import logging
 import os
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import requests
 
 from ingest import db
 from ingest.models import RawFrame
-from ingest.satnogs_client import SatNOGSAuthError, SatNOGSClient, deduplicate
+from ingest.satnogs_client import SatNOGSAuthError, SatNOGSClient
 from ingest.scheduler import run_every
 
 ISS_NORAD_ID = 25544
-OUTPUT_DIR = Path("data/raw")
 
 OVERLAP = timedelta(hours=6)  # look back this far to catch late uploads
 FIRST_RUN_PAGES = 5
@@ -85,9 +80,6 @@ def ingest_once(client: SatNOGSClient, norad_id: int) -> int:
     finally:
         conn.close()
     logging.info("Saved %d new frames (%d already stored) to %s", inserted, len(frames) - inserted, db.DB_PATH)
-
-    out_path = write_jsonl(norad_id, deduplicate(frames))
-    logging.info("Also wrote %s for the Decode stage", out_path)
     return inserted
 
 
@@ -101,16 +93,6 @@ def fetch_since_checkpoint(client: SatNOGSClient, conn: sqlite3.Connection, nora
     start = (checkpoint - OVERLAP).strftime("%Y-%m-%dT%H:%M:%SZ")
     logging.info("NORAD %s: checkpoint %s, fetching frames since %s", norad_id, checkpoint.isoformat(), start)
     return client.fetch_frames(norad_id, start=start, max_pages=CATCH_UP_PAGES)
-
-
-def write_jsonl(norad_id: int, frames: list[RawFrame]) -> Path:
-    """TEMPORARY: Decode still reads this file. Delete once it reads raw_frames."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = OUTPUT_DIR / f"{norad_id}.jsonl"
-    with out_path.open("w") as f:
-        for frame in frames:
-            f.write(json.dumps(frame.to_dict()) + "\n")
-    return out_path
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@
 #   Globe:  http://localhost:8080
 #   API:    http://localhost:8000/api/get-tle-telemetry?ids=25544
 #
-# All Python services share one named volume mounted at /app/data (leo.db, raw/,
-# decoded/, tle/). Use a named volume rather than a bind mount: SQLite file
+# All Python services share one named volume mounted at /app/data (leo.db, tle/,
+# export/). Use a named volume rather than a bind mount: SQLite file
 # locking over macOS bind mounts is unreliable.
 
 name: leo-telemetry
