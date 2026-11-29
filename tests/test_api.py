@@ -16,7 +16,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertFalse(result['databaseReady'])
                 self.assertEqual(result['observations'], [])
 
-    def test_counts_and_recent_limit(self):
+    def test_counts_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'leo.db'
             conn = connect(path)
@@ -32,7 +32,7 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(result['health']['total'], 40)
             self.assertEqual(result['health']['decoded'], 20)
             self.assertEqual(result['health']['rejected'], 20)
-            self.assertEqual(len(result['observations']), 30)
+            self.assertEqual(len(result['observations']), 40)
             self.assertEqual(sum(b['count'] for b in result['reception']), 40)
 
     def test_decoded_payload_and_ranges(self):
@@ -51,6 +51,11 @@ class DashboardTests(unittest.TestCase):
                 for hours, bins in [(6,12),(24,24),(168,7),(720,30)]:
                     result = get_dashboard(hours)
                     self.assertEqual(len(result['reception']), bins)
+                    self.assertEqual(result['historyHours'], hours)
+                    for bucket in result['reception']:
+                        start = datetime.fromisoformat(bucket['start'])
+                        end = datetime.fromisoformat(bucket['end'])
+                        self.assertEqual((end - start).total_seconds(), hours * 3600 / bins)
                     self.assertEqual(sum(b['count'] for b in result['reception']), 1)
                 self.assertEqual(result['observations'][0]['fields'], fields)
                 self.assertIsNone(result['observations'][0]['crcOk'])

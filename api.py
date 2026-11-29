@@ -15,11 +15,13 @@ from track.czml import generate_czml
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+ISS_NORAD_ID = 25544
+
 app = FastAPI(title="LEO Telemetry API")
 
 
 @app.get("/api/get-tle-telemetry")
-def get_tle_telemetry(ids: list[int] = Query(default=[25544])):
+def get_tle_telemetry(ids: list[int] = Query(default=[ISS_NORAD_ID])):
     """
     Get raw TLE data + current telemetry for a list of NORAD IDs.
     """
@@ -38,7 +40,7 @@ def get_tle_telemetry(ids: list[int] = Query(default=[25544])):
 
 
 @app.get("/api/get-czml")
-def get_czml(ids: list[int] = Query(default=[25544])):
+def get_czml(ids: list[int] = Query(default=[ISS_NORAD_ID])):
     """
     Get CZML for a list of NORAD IDs.
     """
@@ -63,38 +65,127 @@ def get_dashboard(hours: int = 168):
     ready = False
     if DB_PATH.exists():
         try:
-            with closing(sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            database_uri = f"{DB_PATH.resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(database_uri, uri=True, timeout=5)) as conn:
                 conn.row_factory = sqlite3.Row
                 conn.execute("BEGIN")
-                ready = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='frames'").fetchone() is not None
+                ready = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='frames'"
+                ).fetchone() is not None
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
-                if "raw_frames" in tables:
-                    diagnostics["rawFrames"] = conn.execute("SELECT COUNT(*) FROM raw_frames WHERE norad_id=25544").fetchone()[0]
-                if "ingest_runs" in tables:
-                    diagnostics["lastRun"] = next((dict(r) for r in conn.execute("SELECT * FROM ingest_runs WHERE norad_id=25544 ORDER BY started_unix DESC, id DESC LIMIT 1")), None)
+                diagnostics = get_pipeline_diagnostics(conn, tables)
                 if ready:
-                    row = conn.execute("""SELECT COUNT(*) AS total, COALESCE(SUM(ok), 0) AS decoded,
-                        COUNT(*) - COALESCE(SUM(ok), 0) AS rejected,
-                        COUNT(DISTINCT station_id) AS stations, MAX(ts) AS lastSeen
-                        FROM frames WHERE norad_id = 25544""").fetchone()
-                    health = dict(row)
-                    for row in conn.execute("""SELECT id, norad_id, ts, observer, station_id, raw_hex, ok, error, crc_ok, packet_type, fields
-                        FROM frames WHERE norad_id = 25544 ORDER BY ts_unix DESC, id DESC LIMIT 30"""):
-                        observations.append({"id": str(row["id"]), "noradId": row["norad_id"],
-                            "satellite": "ISS", "timestamp": row["ts"], "station": row["observer"] or "Unknown",
-                            "stationId": row["station_id"], "frameHex": row["raw_hex"],
-                            "parseStatus": "parsed" if row["ok"] else "error", "error": row["error"],
-                            "crcOk": None if row["crc_ok"] is None else bool(row["crc_ok"]),
-                            "packetType": row["packet_type"], "fields": json.loads(row["fields"])})
-                    positions = [dict(r) for r in conn.execute("SELECT * FROM v_sender_positions WHERE norad_id=25544 AND longitude IS NOT NULL ORDER BY ts_unix DESC LIMIT 100")]
-                    packet_types = [dict(r) for r in conn.execute("SELECT packet_type, n FROM v_packet_type_counts WHERE norad_id=25544 ORDER BY n DESC")]
-                    for row in conn.execute("""SELECT (ts_unix - ?) / ? AS bucket, COUNT(*) AS n
-                        FROM frames WHERE norad_id = 25544 AND ts_unix >= ? AND ts_unix < ? GROUP BY bucket""", (start, bucket_size, start, end)):
-                        counts[row["bucket"]] = row["n"]
+                    health = get_frame_statistics(conn)
+                    observations = get_observations(conn)
+                    positions = get_sender_positions(conn)
+                    packet_types = get_packet_types(conn)
+                    counts = get_reception_history(conn, start, end, bucket_size, counts)
         except sqlite3.Error as exc:
             logging.exception("Dashboard database read failed")
             raise HTTPException(status_code=503, detail="Database temporarily unavailable") from exc
-    return {"updatedAt": now.isoformat(), "databaseReady": ready, "health": health,
-            "observations": observations, "positions": positions, "packetTypes": packet_types, "diagnostics": diagnostics, "reception": [
-                {"end": datetime.fromtimestamp(start + (i + 1) * bucket_size, timezone.utc).isoformat(), "count": n}
-                for i, n in enumerate(counts)]}
+    reception = []
+    for index, count in enumerate(counts):
+        bucket_end = start + (index + 1) * bucket_size
+        reception.append({
+            "start": datetime.fromtimestamp(bucket_end - bucket_size, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(bucket_end, timezone.utc).isoformat(),
+            "count": count,
+        })
+
+    return {
+        "updatedAt": now.isoformat(),
+        "databaseReady": ready,
+        "health": health,
+        "observations": observations,
+        "positions": positions,
+        "packetTypes": packet_types,
+        "diagnostics": diagnostics,
+        "reception": reception,
+        "historyHours": hours,
+    }
+
+
+def get_pipeline_diagnostics(conn, tables):
+    diagnostics = {}
+    if "raw_frames" in tables:
+        diagnostics["rawFrames"] = conn.execute(
+            "SELECT COUNT(*) FROM raw_frames WHERE norad_id = ?", (ISS_NORAD_ID,)
+        ).fetchone()[0]
+        diagnostics["pendingFrames"] = conn.execute(
+            "SELECT COUNT(*) FROM raw_frames WHERE norad_id = ? AND decoded_at IS NULL",
+            (ISS_NORAD_ID,)
+        ).fetchone()[0]
+    if "ingest_runs" in tables:
+        latest_run = conn.execute("""
+            SELECT * FROM ingest_runs
+            WHERE norad_id = ?
+            ORDER BY started_unix DESC, id DESC
+            LIMIT 1
+        """, (ISS_NORAD_ID,)).fetchone()
+        diagnostics["lastRun"] = dict(latest_run) if latest_run else None
+    return diagnostics
+
+
+def get_frame_statistics(conn):
+    row = conn.execute("""SELECT COUNT(*) AS total, COALESCE(SUM(ok), 0) AS decoded,
+        COUNT(*) - COALESCE(SUM(ok), 0) AS rejected,
+        COUNT(DISTINCT station_id) AS stations, MAX(ts) AS lastSeen
+        FROM frames WHERE norad_id = ?""", (ISS_NORAD_ID,)).fetchone()
+    health = dict(row)
+    return health
+
+
+def get_observations(conn):
+    observations = []
+    for row in conn.execute("""SELECT id, norad_id, ts, observer, station_id, raw_hex,
+               ok, error, crc_ok, packet_type, fields
+        FROM frames WHERE norad_id = ? ORDER BY ts_unix DESC, id DESC""", (ISS_NORAD_ID,)):
+        crc_ok = row["crc_ok"]
+        if crc_ok is not None:
+            crc_ok = bool(crc_ok)
+
+        observations.append({
+            "id": str(row["id"]),
+            "noradId": row["norad_id"],
+            "satellite": "ISS",
+            "timestamp": row["ts"],
+            "station": row["observer"] or "Unknown",
+            "stationId": row["station_id"],
+            "frameHex": row["raw_hex"],
+            "parseStatus": "parsed" if row["ok"] else "error",
+            "error": row["error"],
+            "crcOk": crc_ok,
+            "packetType": row["packet_type"],
+            "fields": json.loads(row["fields"]),
+        })
+    return observations
+
+
+def get_sender_positions(conn):
+    rows = conn.execute("""
+        SELECT * FROM v_sender_positions
+        WHERE norad_id = ? AND longitude IS NOT NULL
+        ORDER BY ts_unix DESC
+    """, (ISS_NORAD_ID,))
+    return [dict(row) for row in rows]
+
+
+def get_packet_types(conn):
+    rows = conn.execute("""
+        SELECT packet_type, n FROM v_packet_type_counts
+        WHERE norad_id = ?
+        ORDER BY n DESC
+    """, (ISS_NORAD_ID,))
+    return [dict(row) for row in rows]
+
+
+def get_reception_history(conn, start, end, bucket_size, counts):
+    query = """
+        SELECT (ts_unix - ?) / ? AS bucket, COUNT(*) AS n
+        FROM frames
+        WHERE norad_id = ? AND ts_unix >= ? AND ts_unix < ?
+        GROUP BY bucket
+    """
+    for row in conn.execute(query, (start, bucket_size, ISS_NORAD_ID, start, end)):
+        counts[row["bucket"]] = row["n"]
+    return counts

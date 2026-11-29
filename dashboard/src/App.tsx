@@ -1,40 +1,161 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
-import { getDashboardSnapshot } from './api';
-import type { DashboardSnapshot, Observation, Orbit } from './types';
-const satellites = [[25544, 'ISS (ZARYA)'], [20580, 'Hubble'], [48274, 'Tiangong'], [7530, 'AO-7']] as const;
-const query = satellites.map(([id]) => `ids=${id}`).join('&');
-const time = (s: string | null | undefined) => s ? new Date(s).toISOString().slice(0,19).replace('T',' ') : '—';
-const number = (n: number | null | undefined, digits = 2) => n == null ? '—' : n.toFixed(digits);
-function contents(o: Observation) { const a = o.fields.aprs; return String(a?.text ?? a?.status ?? a?.comment ?? o.fields.info ?? '—'); }
-function Inspector({o}: {o: Observation}) {
-  const f = o.fields;
-  return <div className="inspector"><section><h3>Original frame</h3><pre>{o.frameHex.match(/.{1,2}/g)?.join(' ')}</pre><p>{o.frameHex.length / 2} bytes · Receiver ID {o.stationId ?? 'unknown'}</p><h3>Data-link validation</h3><p>AX.25: {o.parseStatus === 'parsed' ? 'UI frame parsed' : o.error ?? 'Rejected'}</p><p>CRC-16: {o.crcOk == null ? 'Not verified (ISS FCS stripped)' : o.crcOk ? 'Passed' : 'Failed'}</p><p>Frame synchronization and bit destuffing: not independently verifiable from these logs.</p></section><section><h3>Decoded payload</h3><dl><dt>Source</dt><dd>{f.src ?? '—'}</dd><dt>Destination</dt><dd>{f.dest ?? '—'}</dd><dt>Routing path</dt><dd>{f.path?.join(', ') || '—'}</dd><dt>PID</dt><dd>{f.pid == null ? '—' : '0x'+f.pid.toString(16)}</dd><dt>Payload length</dt><dd>{f.info_len ?? '—'} bytes</dd><dt>APRS</dt><dd>{f.aprs ? 'Parsed' : 'Not decoded'}</dd></dl><pre>{f.info ?? 'No decoded payload'}</pre><details><summary>All decoded fields</summary><pre>{JSON.stringify(f,null,2)}</pre></details></section></div>;
-}
+import { useCallback, useState } from 'react';
+import Analytics from './Analytics';
+import Diagnostics from './Diagnostics';
+import OrbitalDetails from './OrbitalDetails';
+import SatelliteControls from './SatelliteControls';
+import SatelliteGlobe from './SatelliteGlobe';
+import TransmissionTable from './TransmissionTable';
+import { getDashboardSnapshot, getOrbits } from './api';
+import { formatUtcTime, formatNumber } from './format';
+import { usePolling } from './usePolling';
+import {
+    satellites,
+    ISS_NORAD_ID,
+    FRAMES_PER_PAGE,
+    DEFAULT_HISTORY_HOURS,
+    FRAME_POLL_MS,
+    ORBIT_POLL_MS
+} from './satellites';
+import type { Position } from './types';
+
 export default function App() {
-  const [snapshot,setSnapshot] = useState<DashboardSnapshot|null>(null);
-  const [orbits,setOrbits] = useState<Orbit[]>([]);
-  const [selected,setSelected] = useState(25544);
-  const [visible,setVisible] = useState<number[]>(satellites.map(([id])=>id));
-  const [positions,setPositions] = useState(false);
-  const [hours,setHours] = useState(168);
-  const [filter,setFilter] = useState('all');
-  const [expanded,setExpanded] = useState<string|null>(null);
-  const [error,setError] = useState('');
-  const [orbitError,setOrbitError] = useState('');
-  const [refresh,setRefresh] = useState(0);
-  const globe = useRef<HTMLIFrameElement>(null);
-  useEffect(()=>{let active=true; let busy=false; async function load(){if(busy)return;busy=true;try{const data=await getDashboardSnapshot(hours);if(active){setSnapshot(data);setError('');}}catch(e){if(active)setError(String(e));}finally{busy=false;}} void load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer);};},[hours,refresh]);
-  useEffect(()=>{let active=true;let busy=false;async function load(){if(busy)return;busy=true;try{const r=await fetch('/api/get-tle-telemetry?'+query);if(!r.ok)throw Error('HTTP '+r.status);const data=await r.json();if(active){setOrbits(data);setOrbitError('');}}catch(e){if(active)setOrbitError(String(e));}finally{busy=false;}}void load();const timer=setInterval(load,15000);return()=>{active=false;clearInterval(timer);};},[refresh]);
-  function syncGlobe(){globe.current?.contentWindow?.postMessage({type:'leo-settings',selected,visible,positions:positions?snapshot?.positions??[]:[]},window.location.origin);}
-  useEffect(syncGlobe,[selected,visible,positions,snapshot]);
-  const orbit=orbits.find(o=>o.norad_id===selected);
-  const rows=(snapshot?.observations??[]).filter(o=>filter==='all'||(filter==='parsed'&&o.parseStatus==='parsed')||(filter==='error'&&o.parseStatus==='error')||o.packetType===filter);
-  const chart=snapshot?.reception??[];const max=Math.max(1,...chart.map(b=>b.count));const health=snapshot?.databaseReady?snapshot.health:null;
-  return <main><header><h1>LEO Data-Link &amp; Telemetry</h1><span>UTC · SatNOGS / CelesTrak</span><button onClick={()=>setRefresh(n=>n+1)}>Refresh</button></header>
-  <div className="workstation"><aside><h2>Satellites</h2>{satellites.map(([id,name])=><div className={'sat '+(selected===id?'selected':'')} key={id}><input aria-label={'Show '+name} type="checkbox" checked={visible.includes(id)} onChange={e=>setVisible(v=>e.target.checked?[...v,id]:v.filter(x=>x!==id))}/><button onClick={()=>setSelected(id)}>{name}<small>{id} · {id===25544?'AX.25 / APRS':'Orbit only'}</small></button></div>)}<h3>Map layers</h3><label><input type="checkbox" checked={positions} onChange={e=>setPositions(e.target.checked)}/> APRS sender positions</label><p className="muted">{snapshot?.positions.length??0} recent position reports. Historical sender locations, not satellite positions.</p></aside>
-  <iframe ref={globe} onLoad={syncGlobe} className="globe" src="/globe/" title="Satellite orbital tracking"/>
-  <section className="orbit"><h2>{orbit?.sat_name??satellites.find(([id])=>id===selected)?.[1]}</h2><p className="muted">Calculated orbital state · NORAD {selected}</p>{orbitError&&<p className="error">Orbit request failed: {orbitError}</p>}{!orbit?<p>No orbital data returned yet.</p>:<><dl>{[['Latitude',number(orbit.latitude_deg)+'°'],['Longitude',number(orbit.longitude_deg)+'°'],['Altitude',number(orbit.altitude_km,1)+' km'],['Inertial speed',number(orbit.speed_inertial_kms)+' km/s'],['Earth-relative speed',number(orbit.speed_earth_kms)+' km/s'],['Ground speed',number(orbit.speed_ground_kms)+' km/s'],['Inclination',number(orbit.inclination_deg)+'°'],['Period',number(orbit.period_minutes,1)+' min'],['TLE age',number(orbit.tle_age_hours,1)+' h'],['Designator',orbit.intl_designator],['TLE epoch',time(orbit.utc_epoch)],['Computed',time(orbit.computed_at)]].map(([k,v])=><Fragment key={k}><dt>{k}</dt><dd>{v}</dd></Fragment>)}</dl><details><summary>Raw orbital elements</summary><pre>{orbit.line1+'\n'+orbit.line2}</pre></details></>}<p className="muted">TLE / SGP4 estimates, not radio measurements. Panel shows current-time calculations.</p></section></div>
-  <section className="communications"><div className="sectionhead"><h2>ISS received transmissions</h2><span>AX.25 / APRS · latest 30 processed frames</span><select aria-label="Filter recent frames" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All frames</option><option value="parsed">Parsed AX.25</option><option value="error">Rejected</option>{snapshot?.packetTypes.filter(p=>p.packet_type).map(p=><option key={p.packet_type} value={p.packet_type!}>{p.packet_type}</option>)}</select></div>{error&&<p className="error">{error} — previously loaded data may be stale.</p>}{snapshot&&!snapshot.databaseReady&&<p>Waiting for processed-frame database.</p>}<div className="tablewrap"><table><thead><tr>{['Reception (UTC)','Source','Destination','Packet type','Decoded contents','Receiver','Result'].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{rows.map(o=><Fragment key={o.id}><tr><td className="mono"><button className="link" onClick={()=>setExpanded(expanded===o.id?null:o.id)} aria-expanded={expanded===o.id}>{expanded===o.id?'−':'+'} {time(o.timestamp)}</button></td><td>{o.fields.src??'—'}</td><td>{o.fields.dest??'—'}</td><td>{o.packetType??'—'}</td><td className="payload">{o.parseStatus==='error'?o.error:contents(o)}</td><td>{o.station}</td><td className={o.parseStatus==='error'?'error':'ok'}>{o.parseStatus==='error'?'Rejected':'Parsed'}</td></tr>{expanded===o.id&&<tr><td colSpan={7}><Inspector o={o}/></td></tr>}</Fragment>)}{!rows.length&&<tr><td colSpan={7}>No matching processed frames.</td></tr>}</tbody></table></div></section>
-  <div className="analytics"><section><div className="sectionhead"><h2>Reception history</h2><select aria-label="Reception history range" value={hours} onChange={e=>setHours(Number(e.target.value))}>{[[6,'6 hours'],[24,'24 hours'],[168,'7 days'],[720,'30 days']].map(([n,l])=><option key={n} value={n}>{l}</option>)}</select></div><p className="muted">Processed frames by reception time · {hours===6?'30 min':hours===24?'1 hour':'1 day'} per bin</p>{health?<><div className="chart">{chart.map(b=><div key={b.end} title={time(b.end)+' UTC: '+b.count} className="barcell"><span>{b.count||''}</span><div className="bar" style={{height:`${b.count/max*100}px`}}/></div>)}</div><div className="axis"><span>{time(chart[0]?.end)}</span><span>{time(chart.at(-1)?.end)}</span></div>{!chart.some(b=>b.count)&&<p>No processed frames in this interval.</p>}</>:<p>Data unavailable.</p>}</section><section><h2>Decoded packet types</h2><table><tbody>{snapshot?.packetTypes.map(p=><tr key={p.packet_type}><td>{p.packet_type??'Unknown'}</td><td className="mono">{p.n}</td></tr>)}</tbody></table><p className="muted">All stored parsed AX.25 frames; unparsed means APRS interpretation was unavailable.</p></section></div>
-  <details className="diagnostics"><summary>Data-link and pipeline diagnostics</summary><p>Raw archive: {snapshot?.diagnostics.rawFrames??'—'} · Processed: {health?.total??'—'} · Parsed: {health?.decoded??'—'} · Rejected: {health?.rejected??'—'} · Known receiver IDs: {health?.stations??'—'}</p><p>Last processed reception: {time(health?.lastSeen)} · Database read: {time(snapshot?.updatedAt)}</p><h3>Latest ingestion run</h3><pre>{JSON.stringify(snapshot?.diagnostics.lastRun??null,null,2)}</pre></details></main>;
+    const [selectedSatelliteId, setSelectedSatelliteId] = useState(ISS_NORAD_ID);
+    const [visibleSatelliteIds, setVisibleSatelliteIds] = useState(satellites.map(satellite => satellite.id));
+    const [positions, setPositions] = useState(false);
+    const [historyHours, setHistoryHours] = useState(DEFAULT_HISTORY_HOURS);
+    const [filter, setFilter] = useState('all');
+    const [expandedFrameId, setExpandedFrameId] = useState<string | null>(null);
+    const [page, setPage] = useState(0);
+    const [cameraFocusRequest, setCameraFocusRequest] = useState(0);
+    const [lighting, setLighting] = useState(true);
+    const [selectedPositionReport, setSelectedPositionReport] = useState<Position | null>(null);
+
+    const loadSnapshot = useCallback(() => getDashboardSnapshot(historyHours), [historyHours]);
+    const { data: snapshot, error } = usePolling(loadSnapshot, FRAME_POLL_MS);
+    const { data: orbits, error: orbitError } = usePolling(getOrbits, ORBIT_POLL_MS);
+
+    function toggleSatellite(id: number, checked: boolean) {
+        setVisibleSatelliteIds(previous => {
+            if (checked) {
+                return previous.includes(id) ? previous : [...previous, id];
+            }
+            return previous.filter(satelliteId => satelliteId !== id);
+        });
+    }
+
+    function selectSatellite(id: number) {
+        selectFromGlobe(id);
+        // A hidden satellite must be visible before the camera can focus on it.
+        toggleSatellite(id, true);
+        setCameraFocusRequest(previous => previous + 1);
+    }
+
+    function closeReport() {
+        setSelectedPositionReport(null);
+    }
+
+    function selectFromGlobe(id: number) {
+        setSelectedSatelliteId(id);
+        closeReport();
+    }
+
+    function togglePositions(enabled: boolean) {
+        setPositions(enabled);
+        if (!enabled) {
+            closeReport();
+        }
+    }
+
+    function selectPositionReport(report: Position) {
+        if (positions) {
+            setSelectedPositionReport(report);
+        }
+    }
+
+    function inspectReport() {
+        if (!selectedPositionReport || !snapshot) {
+            return;
+        }
+        const index = snapshot.observations.findIndex(
+            observation => observation.id === String(selectedPositionReport.id)
+        );
+        if (index < 0) {
+            return;
+        }
+        setFilter('all');
+        setPage(Math.floor(index / FRAMES_PER_PAGE));
+        setExpandedFrameId(String(selectedPositionReport.id));
+        requestAnimationFrame(() => {
+            const frame = document.getElementById(`frame-${selectedPositionReport.id}`);
+            frame?.scrollIntoView({ block: 'center' });
+        });
+    }
+
+    return (
+        <main>
+            <header>
+                <h1>LEO Data-Link &amp; Telemetry</h1>
+                <span>UTC · SatNOGS / CelesTrak</span>
+                <small className="muted">Auto-updating</small>
+            </header>
+            <div className="workstation">
+                <SatelliteControls
+                    selected={selectedSatelliteId}
+                    visible={visibleSatelliteIds}
+                    lighting={lighting}
+                    positions={positions}
+                    positionCount={snapshot?.positions.length ?? 0}
+                    toggleSatellite={toggleSatellite}
+                    selectSatellite={selectSatellite}
+                    setLighting={setLighting}
+                    setPositions={togglePositions}
+                />
+                <SatelliteGlobe
+                    selected={selectedSatelliteId}
+                    visible={visibleSatelliteIds}
+                    focus={cameraFocusRequest}
+                    lighting={lighting}
+                    positions={positions ? snapshot?.positions ?? [] : []}
+                    onSelect={selectFromGlobe}
+                    onReport={selectPositionReport}
+                />
+                <OrbitalDetails
+                    orbits={orbits ?? []}
+                    selected={selectedSatelliteId}
+                    orbitError={orbitError}
+                />
+            </div>
+            {selectedPositionReport && (
+                <section className="report-detail">
+                    <h2>APRS report: {selectedPositionReport.sender}</h2>
+                    <p>
+                        {formatUtcTime(selectedPositionReport.ts)} UTC
+                        {' · '}
+                        {formatNumber(selectedPositionReport.latitude)}°,
+                        {' '}
+                        {formatNumber(selectedPositionReport.longitude)}°
+                    </p>
+                    <p>Packet type: {selectedPositionReport.packet_type ?? '—'}</p>
+                    <button onClick={inspectReport}>
+                        Inspect transmission
+                    </button>
+                    <button onClick={closeReport}>
+                        Close
+                    </button>
+                </section>
+            )}
+            <TransmissionTable
+                snapshot={snapshot}
+                error={error}
+                filter={filter}
+                setFilter={setFilter}
+                page={page}
+                setPage={setPage}
+                expanded={expandedFrameId}
+                setExpanded={setExpandedFrameId}
+            />
+            <Analytics snapshot={snapshot} hours={historyHours} setHours={setHistoryHours} />
+            <Diagnostics snapshot={snapshot} />
+        </main>
+    );
 }
